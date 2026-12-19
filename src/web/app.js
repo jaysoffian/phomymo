@@ -1868,7 +1868,7 @@ async function handleBatchPrint() {
     return;
   }
 
-  if (!tryBeginPrint()) return;
+  if (!(await tryBeginPrint())) return;
 
   const btn = $('#template-print-btn');
   const originalText = btn.textContent;
@@ -2010,7 +2010,7 @@ async function handlePrintSinglePreview() {
     return;
   }
 
-  if (!tryBeginPrint()) return;
+  if (!(await tryBeginPrint())) return;
 
   const btn = $('#full-preview-print');
   const originalText = btn.textContent;
@@ -4628,11 +4628,35 @@ function initPrinterModelPrompt() {
   });
 }
 
+// Connect and all print entry points share one device picker.
+let pendingConnection = null;
+let pendingQuery = null;
+
+function handleConnect(event) {
+  if (!pendingConnection) {
+    pendingConnection = connectPrinter(event).finally(() => {
+      pendingConnection = null;
+    });
+  }
+  return pendingConnection;
+}
+
+async function queryPrinterInfo(transport) {
+  if (state.printInProgress || state.transport !== transport) return;
+  if (!transport?.isConnected() || !transport.queryAll) return;
+  if (pendingQuery) return pendingQuery;
+
+  pendingQuery = transport.queryAll().finally(() => {
+    pendingQuery = null;
+  });
+  return pendingQuery;
+}
+
 /**
  * Handle connect button click
  * @param {MouseEvent} event - Click event (shift+click shows all devices)
  */
-async function handleConnect(event) {
+async function connectPrinter(event) {
   // No transports at all → tell the user which browsers do work
   if (!state.canPrint) {
     alert(
@@ -4736,10 +4760,11 @@ async function handleConnect(event) {
     if (isBLE && state.transport.onPrinterInfo !== undefined) {
       state.transport.onPrinterInfo = updatePrinterInfoFromQuery;
 
-      // Query printer info after a short delay
+      // Ignore this timer if the user switches printers before it fires.
+      const transport = state.transport;
       setTimeout(async () => {
         try {
-          await state.transport.queryAll();
+          await queryPrinterInfo(transport);
         } catch (e) {
           console.warn('Failed to query printer info:', e.message);
         }
@@ -4760,12 +4785,20 @@ async function handleConnect(event) {
  * Claim the single print slot. Returns false if a print is already in
  * progress so a second click cannot start an overlapping job.
  */
-function tryBeginPrint() {
+async function tryBeginPrint() {
   if (state.printInProgress) {
     setStatus('Printing already in progress...');
     return false;
   }
+  // Reserve the slot before waiting so no more queries or prints can start.
   state.printInProgress = true;
+  if (pendingQuery) {
+    try {
+      await pendingQuery;
+    } catch {
+      // The caller that requested the status handles query errors.
+    }
+  }
   return true;
 }
 
@@ -4777,7 +4810,7 @@ function endPrint() {
  * Handle print button click
  */
 async function handlePrint() {
-  if (!tryBeginPrint()) return;
+  if (!(await tryBeginPrint())) return;
 
   const btn = $('#print-btn');
   const originalText = btn.textContent;
@@ -7282,10 +7315,11 @@ function init() {
   });
 
   $('#printer-info-refresh').addEventListener('click', async () => {
+    if (state.printInProgress) return;
     if (state.transport?.isConnected() && state.transport.queryAll) {
       try {
         setStatus('Querying printer...');
-        await state.transport.queryAll();
+        await queryPrinterInfo(state.transport);
         setStatus('Printer info updated');
       } catch (e) {
         console.warn('Failed to query printer:', e.message);
@@ -7422,7 +7456,7 @@ function init() {
 
   // Density test button
   $('#print-density-test').addEventListener('click', async () => {
-    if (!tryBeginPrint()) return;
+    if (!(await tryBeginPrint())) return;
 
     const btn = $('#print-density-test');
     const originalText = btn.innerHTML;
